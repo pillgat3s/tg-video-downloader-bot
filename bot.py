@@ -31,6 +31,12 @@ logger = logging.getLogger(__name__)
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 MAX_SIZE_BYTES = 50 * 1024 * 1024  # 50 MB
 
+# H.264 encoder speed. Defaults match the original settings; a slower host
+# (Raspberry Pi) sets X264_PRESET=veryfast and X264_THREADS=4 to finish
+# about three times sooner at nearly the same quality.
+X264_PRESET = os.environ.get("X264_PRESET", "fast")
+X264_THREADS = os.environ.get("X264_THREADS", "2")
+
 MINI_APP_HOST = os.environ.get("RAILWAY_PUBLIC_DOMAIN", "").strip()
 
 COOKIES_FILE = Path("cookies.txt")
@@ -179,8 +185,8 @@ def reencode_h264(input_path: str) -> str:
     output_path = input_path.replace(".mp4", "_h264.mp4")
     subprocess.run(
         ["ffmpeg", "-y", "-i", input_path,
-         "-vcodec", "libx264", "-crf", "23", "-preset", "fast",
-         "-threads", "2", "-acodec", "aac", "-movflags", "+faststart", output_path],
+         "-vcodec", "libx264", "-crf", "23", "-preset", X264_PRESET,
+         "-threads", X264_THREADS, "-acodec", "aac", "-movflags", "+faststart", output_path],
         check=True, capture_output=True,
     )
     return output_path
@@ -264,8 +270,8 @@ def overlay_text(video_path: str, text: str, font_idx: int, color: str, size_idx
     subprocess.run(
         ["ffmpeg", "-y", "-i", video_path,
          "-vf", ",".join(filters),
-         "-c:v", "libx264", "-crf", "23", "-preset", "fast",
-         "-threads", "2", "-c:a", "copy", out_path],
+         "-c:v", "libx264", "-crf", "23", "-preset", X264_PRESET,
+         "-threads", X264_THREADS, "-c:a", "copy", out_path],
         check=True, capture_output=True,
     )
     for lf in line_files:
@@ -451,7 +457,7 @@ def _slideshow_ffmpeg_cmd(img_paths: list[str], audio_path: str | None, out: str
     cmd += ["-filter_complex", f"{chains}{joined}concat=n={n}:v=1:a=0[v]", "-map", "[v]"]
     if audio_path:
         cmd += ["-map", f"{n}:a", "-c:a", "aac", "-shortest"]
-    cmd += ["-c:v", "libx264", "-crf", "23", "-preset", "fast", "-threads", "2",
+    cmd += ["-c:v", "libx264", "-crf", "23", "-preset", X264_PRESET, "-threads", X264_THREADS,
             "-movflags", "+faststart", out]
     return cmd
 
@@ -546,8 +552,8 @@ def compress_to_limit(video_path: str, tmpdir: str, target_bytes: int = 47 * 102
     passlog = os.path.join(tmpdir, "compress_passlog")
     base = [
         "ffmpeg", "-y", "-i", video_path,
-        "-c:v", "libx264", "-preset", "fast", "-b:v", f"{video_kbps}k",
-        "-passlogfile", passlog, "-threads", "2",
+        "-c:v", "libx264", "-preset", X264_PRESET, "-b:v", f"{video_kbps}k",
+        "-passlogfile", passlog, "-threads", X264_THREADS,
     ]
     subprocess.run(base + ["-pass", "1", "-an", "-f", "mp4", "/dev/null"],
                    check=True, capture_output=True)
@@ -1296,8 +1302,8 @@ def stretch_video(video_path: str, w_r: int, h_r: int, label: str) -> str:
     subprocess.run(
         ["ffmpeg", "-y", "-i", video_path,
          "-vf", f"scale={new_w}:{new_h},setsar=1",
-         "-c:v", "libx264", "-crf", "23", "-preset", "fast",
-         "-threads", "2", "-c:a", "copy", output_path],
+         "-c:v", "libx264", "-crf", "23", "-preset", X264_PRESET,
+         "-threads", X264_THREADS, "-c:a", "copy", output_path],
         check=True, capture_output=True,
     )
     return output_path
@@ -1700,8 +1706,8 @@ async def handle_crop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             subprocess.run(
                 ["ffmpeg", "-y", "-i", video_path,
                  "-vf", f"crop={cw}:{ch}:{cx}:{cy}",
-                 "-c:v", "libx264", "-crf", "23", "-preset", "fast",
-                 "-threads", "2", "-c:a", "copy", out_path],
+                 "-c:v", "libx264", "-crf", "23", "-preset", X264_PRESET,
+                 "-threads", X264_THREADS, "-c:a", "copy", out_path],
                 check=True, capture_output=True,
             )
             size = os.path.getsize(out_path)
@@ -2090,9 +2096,9 @@ async def handle_mp4_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 subprocess.run(
                     ["ffmpeg", "-y", "-i", in_path,
                      "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-                     "-c:v", "libx264", "-crf", "23", "-preset", "fast",
+                     "-c:v", "libx264", "-crf", "23", "-preset", X264_PRESET,
                      "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-                     "-threads", "2", "-an", out_path],
+                     "-threads", X264_THREADS, "-an", out_path],
                     check=True, capture_output=True,
                 )
                 size = os.path.getsize(out_path)
@@ -2129,9 +2135,9 @@ async def handle_mp4_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             subprocess.run(
                 ["ffmpeg", "-y", "-i", in_path,
                  "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-                 "-c:v", "libx264", "-crf", "23", "-preset", "fast",
+                 "-c:v", "libx264", "-crf", "23", "-preset", X264_PRESET,
                  "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-                 "-threads", "2", "-an", out_path],
+                 "-threads", X264_THREADS, "-an", out_path],
                 check=True, capture_output=True,
             )
             size = os.path.getsize(out_path)
@@ -2166,6 +2172,14 @@ def main() -> None:
         ApplicationBuilder()
         .token(TOKEN)
         .persistence(persistence)
+        # Opening a connection to Telegram sometimes takes just over the 5 s
+        # default; uploads of large videos need longer than 20 s on home lines.
+        .connect_timeout(20.0)
+        .read_timeout(30.0)
+        .write_timeout(60.0)
+        .media_write_timeout(300.0)
+        .pool_timeout(20.0)
+        .get_updates_connect_timeout(20.0)
         .post_init(post_init)
         .post_shutdown(post_shutdown)
         .build()
