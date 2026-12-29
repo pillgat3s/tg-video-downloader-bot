@@ -9,8 +9,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from aiohttp import web as aio_web
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -56,7 +55,6 @@ _H264_FORMAT = (
     '/bv*+ba/b'
 )
 
-MINI_APP_HOST = os.environ.get("RAILWAY_PUBLIC_DOMAIN", "").strip()
 
 COOKIES_FILE = Path("cookies.txt")
 _COOKIES_B64 = os.environ.get("INSTAGRAM_COOKIES", "").strip()
@@ -92,8 +90,6 @@ START_STEPS  = [0, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240]
 
 # token -> {path: str, tmpdir: TemporaryDirectory, duration: float}
 _audio_sessions: dict[str, dict] = {}
-_web_runner: aio_web.AppRunner | None = None
-_bot_app: Application | None = None  # set in post_init, used by web endpoints
 
 
 # ---------------------------------------------------------------------------
@@ -548,7 +544,7 @@ def fmt_start(start: float) -> str:
 # Keyboard
 # ---------------------------------------------------------------------------
 
-def build_keyboard(volume: int, start: float, loop: bool = False, mini_app_url: str | None = None, show_loop: bool = False) -> InlineKeyboardMarkup:
+def build_keyboard(volume: int, start: float, loop: bool = False, show_loop: bool = False) -> InlineKeyboardMarkup:
     vi = VOLUME_STEPS.index(volume) if volume in VOLUME_STEPS else VOLUME_STEPS.index(100)
     vd = VOLUME_STEPS[max(0, vi - 1)]
     vu = VOLUME_STEPS[min(len(VOLUME_STEPS) - 1, vi + 1)]
@@ -557,11 +553,7 @@ def build_keyboard(volume: int, start: float, loop: bool = False, mini_app_url: 
     ps = prev_step(start)
     ns = next_step(start)
 
-    third_row = (
-        [InlineKeyboardButton("🎧 Precise selector", web_app=WebAppInfo(url=mini_app_url))]
-        if mini_app_url
-        else [InlineKeyboardButton("🎧 Preview 15s", callback_data="preview")]
-    )
+    third_row = [InlineKeyboardButton("🎧 Preview 15s", callback_data="preview")]
 
     loop_label = "🔁 Loop: ON" if loop else "➡️ Loop: OFF"
     rows = [
@@ -588,100 +580,7 @@ def build_keyboard(volume: int, start: float, loop: bool = False, mini_app_url: 
     return InlineKeyboardMarkup(rows)
 
 
-# ---------------------------------------------------------------------------
-# aiohttp web server
-# ---------------------------------------------------------------------------
-
-async def serve_audio(request: aio_web.Request) -> aio_web.Response:
-    token = request.match_info["token"]
-    session = _audio_sessions.get(token)
-    if not session or not os.path.exists(session["path"]):
-        raise aio_web.HTTPNotFound()
-    return aio_web.FileResponse(
-        session["path"],
-        headers={"Cache-Control": "no-cache", "Access-Control-Allow-Origin": "*"},
-    )
-
-
-async def serve_miniapp(request: aio_web.Request) -> aio_web.Response:
-    return aio_web.FileResponse(Path(__file__).parent / "miniapp.html")
-
-
-async def set_position(request: aio_web.Request) -> aio_web.Response:
-    """Called by the Mini App when the user confirms a position (GET with query params)."""
-    try:
-        q          = request.rel_url.query
-        token      = q["token"]
-        chat_id    = int(q["chat_id"])
-        user_id    = int(q["user_id"])
-        message_id = int(q.get("message_id") or 0)
-        start_sec  = round(float(q["start_sec"]), 2)
-    except (KeyError, ValueError, TypeError) as e:
-        logger.error("set_position bad params: %s", e)
-        return aio_web.Response(status=400, text=f"Bad request: {e}")
-
-    if not _bot_app:
-        return aio_web.Response(status=503, text="Bot not ready")
-
-    try:
-        if token not in _audio_sessions:
-            logger.warning("set_position: session %s not found (may have expired after redeploy)", token)
-            # Don't reject — still update user_data and respond so mini app can close
-
-        # Update user data
-        if user_id not in _bot_app.user_data:
-            _bot_app.user_data[user_id] = {}
-        user_data = _bot_app.user_data[user_id]
-        user_data["mix_start"] = start_sec
-        user_data["edit_state"] = "configuring"
-
-        volume    = user_data.get("mix_volume", 100)
-        loop      = user_data.get("mix_loop", False)
-        audio_dur = user_data.get("edit_audio_duration", float("inf"))
-        video_dur = user_data.get("edit_video_duration", float("inf"))
-        show_loop = audio_dur > 0 and audio_dur < video_dur
-        mini_app_url = user_data.get("mini_app_url")
-
-        total = int(start_sec)
-        m, s  = divmod(total, 60)
-        frac  = start_sec - total
-        pos_str = f"{m}:{s:02d}.{int(round(frac * 10))}" if frac >= 0.05 else f"{m}:{s:02d}"
-
-        # Try to edit the existing keyboard message in-place
-        edited = False
-        if message_id:
-            try:
-                await _bot_app.bot.edit_message_reply_markup(
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    reply_markup=build_keyboard(volume, start_sec, loop, mini_app_url, show_loop),
-                )
-                edited = True
-            except Exception as e:
-                logger.error("Failed to edit keyboard: %s", e)
-
-        # Fall back to sending a new message if edit failed
-        if not edited:
-            try:
-                await _bot_app.bot.send_message(
-                    chat_id=chat_id,
-                    text=f"✅ Position set to {pos_str} — adjust volume then Mix & Send:",
-                    reply_markup=build_keyboard(volume, start_sec, loop, None, show_loop),
-                )
-            except Exception as e:
-                logger.error("Failed to send fallback message: %s", e)
-
-        return aio_web.Response(status=200, text="OK")
-
-    except Exception as e:
-        logger.exception("set_position unhandled error: %s", e)
-        return aio_web.Response(status=500, text=f"{type(e).__name__}: {e}")
-
-
 async def post_init(application: Application) -> None:
-    global _web_runner, _bot_app
-    _bot_app = application
-
     # Restore Instagram cookies from persistence if env var not set
     if not _COOKIES_B64:
         ig = application.bot_data.get("ig_cookies")
@@ -700,24 +599,6 @@ async def post_init(application: Application) -> None:
         ("settings","Video quality (SD/HD) and mix volume"),
         ("help",    "Show all commands and info"),
     ])
-
-    if not MINI_APP_HOST:
-        logger.info("RAILWAY_PUBLIC_DOMAIN not set — Mini App disabled")
-        return
-    aio_app = aio_web.Application()
-    aio_app.router.add_get("/audio/{token}", serve_audio)
-    aio_app.router.add_get("/miniapp", serve_miniapp)
-    aio_app.router.add_get("/set-position", set_position)
-    _web_runner = aio_web.AppRunner(aio_app)
-    await _web_runner.setup()
-    port = int(os.environ.get("PORT", 8080))
-    await aio_web.TCPSite(_web_runner, "0.0.0.0", port).start()
-    logger.info("Web server started on port %d", port)
-
-
-async def post_shutdown(application: Application) -> None:
-    if _web_runner:
-        await _web_runner.cleanup()
 
 
 def _cleanup_session(token: str | None) -> None:
@@ -799,27 +680,10 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     await status.delete()
 
-    # Send the keyboard message; we need its message_id to build the Mini App URL
-    sent = await update.message.reply_text(
-        "🎵 Audio ready! Use the buttons to set start position, or open the Precise Selector:",
-        reply_markup=build_keyboard(volume, 0, loop, None, show_loop),  # placeholder — updated below
+    await update.message.reply_text(
+        "🎵 Audio ready! Use the buttons to set the start position:",
+        reply_markup=build_keyboard(volume, 0, loop, show_loop),
     )
-
-    # Build Mini App URL now that we have the message_id.
-    # web_app InlineKeyboardButton is only allowed in private chats (Telegram API restriction).
-    mini_app_url = None
-    if MINI_APP_HOST and update.effective_chat.type == "private":
-        chat_id = update.effective_chat.id
-        user_id = update.effective_user.id
-        mini_app_url = (
-            f"https://{MINI_APP_HOST}/miniapp"
-            f"?token={token}&duration={int(duration)}"
-            f"&chat_id={chat_id}&user_id={user_id}&message_id={sent.message_id}"
-        )
-        context.user_data["mini_app_url"] = mini_app_url
-        context.user_data["keyboard_message_id"] = sent.message_id
-        # Edit keyboard to include the Mini App button with the correct URL
-        await sent.edit_reply_markup(build_keyboard(volume, 0, loop, mini_app_url, show_loop))
 
 
 async def handle_mix_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -901,8 +765,7 @@ async def handle_mix_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         loop = context.user_data["mix_loop"]
 
     if data != "mix":
-        mini_app_url = context.user_data.get("mini_app_url")
-        await query.edit_message_reply_markup(build_keyboard(volume, start, loop, mini_app_url, show_loop))
+        await query.edit_message_reply_markup(build_keyboard(volume, start, loop, show_loop))
         return
 
     # --- Do the mix ---
@@ -2005,7 +1868,6 @@ def main() -> None:
         .pool_timeout(20.0)
         .get_updates_connect_timeout(20.0)
         .post_init(post_init)
-        .post_shutdown(post_shutdown)
         .build()
     )
     app.add_handler(CommandHandler("start",      handle_start))
