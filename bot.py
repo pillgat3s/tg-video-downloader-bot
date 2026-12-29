@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import re
@@ -663,7 +664,7 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await status.edit_text("❌ Failed to download audio. Please try again.")
         return
 
-    duration = get_audio_duration(audio_path)
+    duration = await asyncio.to_thread(get_audio_duration, audio_path)
     token    = str(uuid.uuid4())
     _audio_sessions[token] = {"path": audio_path, "tmpdir": tmpdir, "duration": duration}
 
@@ -712,12 +713,12 @@ async def handle_mix_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
             with tempfile.TemporaryDirectory() as tmpdir:
                 if session and os.path.exists(session["path"]):
                     audio_path = session["path"]
-                    preview_path = extract_audio_preview(audio_path, start, tmpdir)
+                    preview_path = await asyncio.to_thread(extract_audio_preview, audio_path, start, tmpdir)
                 elif audio_file_id:
                     tg = await context.bot.get_file(audio_file_id)
                     audio_path = os.path.join(tmpdir, "audio")
                     await tg.download_to_drive(audio_path)
-                    preview_path = extract_audio_preview(audio_path, start, tmpdir)
+                    preview_path = await asyncio.to_thread(extract_audio_preview, audio_path, start, tmpdir)
                 else:
                     await query.answer("No audio found.", show_alert=True)
                     return
@@ -796,7 +797,7 @@ async def handle_mix_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
                 audio_path = os.path.join(tmpdir, "audio")
                 await audio_tg.download_to_drive(audio_path)
 
-            mixed_path = mix_audio_into_video(video_path, audio_path, volume, start, loop)
+            mixed_path = await asyncio.to_thread(mix_audio_into_video, video_path, audio_path, volume, start, loop)
 
             size = os.path.getsize(mixed_path)
             if size > MAX_SIZE_BYTES:
@@ -861,7 +862,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 video_tg   = await context.bot.get_file(video_file_id)
                 video_path = os.path.join(tmpdir, "video.mp4")
                 await video_tg.download_to_drive(video_path)
-                out_path = stretch_video(video_path, w_r, h_r, label)
+                out_path = await asyncio.to_thread(stretch_video, video_path, w_r, h_r, label)
                 size = os.path.getsize(out_path)
                 if size > MAX_SIZE_BYTES:
                     await status_msg.edit_text(f"Stretched video is too large ({size/1024/1024:.1f} MB).")
@@ -898,6 +899,25 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await process_url(update, context, url)
 
 
+def friendly_download_error(e: Exception, url: str) -> str:
+    """A short message for the user; the technical details go to the log only."""
+    if isinstance(e, subprocess.CalledProcessError):
+        return ("❌ The video downloaded, but converting it failed. Please try again — "
+                "or switch to SD in /settings, which needs no converting.")
+    msg = str(e).lower()
+    if any(k in msg for k in ("private", "login required", "log in", "sign in to confirm",
+                              "confirm you", "cookies")):
+        return "❌ That video needs a login to view (it may be private or age-restricted), so I can't download it."
+    if any(k in msg for k in ("not available", "unavailable", "removed", "deleted",
+                              "404", "does not exist", "no video", "no media")):
+        return "❌ That video isn't available — it may have been deleted or the link is wrong."
+    if any(k in msg for k in ("429", "rate-limit", "rate limit", "too many requests")):
+        return "❌ The site is limiting downloads right now. Please try again in a few minutes."
+    if any(k in msg for k in ("timed out", "timeout", "connection", "network", "name resolution", "urlopen error")):
+        return "❌ I couldn't reach the site. Please try again in a moment."
+    return "❌ I couldn't download that video. Please check the link and try again."
+
+
 async def process_url(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str) -> None:
     status_msg = await update.message.reply_text(downloading_message(url))
 
@@ -913,10 +933,10 @@ async def process_url(update: Update, context: ContextTypes.DEFAULT_TYPE, url: s
         with tempfile.TemporaryDirectory() as tmpdir:
             output_template = os.path.join(tmpdir, "video.%(ext)s")
             try:
-                video_path, info = download_video(url, output_template, yt_cookies_path,
+                video_path, info = await asyncio.to_thread(download_video, url, output_template, yt_cookies_path,
                                                   user_quality(context.user_data))
             except yt_dlp.utils.UnsupportedError:
-                await status_msg.edit_text("Unsupported URL or platform.")
+                await status_msg.edit_text("❌ I can't download from that link — the site or page type isn't supported.")
                 return
             except Exception as e:
                 err_str = str(e)
@@ -936,9 +956,7 @@ async def process_url(update: Update, context: ContextTypes.DEFAULT_TYPE, url: s
                             "Use /setigcookies to upload your Instagram cookies and fix this."
                         )
                 else:
-                    await status_msg.edit_text(
-                        f"Download failed: {type(e).__name__}: {err_str.split(chr(10))[0][:180]}"
-                    )
+                    await status_msg.edit_text(friendly_download_error(e, url))
                 return
 
             size = os.path.getsize(video_path)
@@ -1007,12 +1025,12 @@ async def handle_compress_callback(update: Update, context: ContextTypes.DEFAULT
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
             output_template = os.path.join(tmpdir, "video.%(ext)s")
-            video_path, info = download_video(url, output_template,
+            video_path, info = await asyncio.to_thread(download_video, url, output_template,
                                               quality=user_quality(context.user_data))
             await query.edit_message_text(
                 "🗜 Compressing to fit under 50 MB… this can take a few minutes."
             )
-            out_path = compress_to_limit(video_path, tmpdir)
+            out_path = await asyncio.to_thread(compress_to_limit, video_path, tmpdir)
             size = os.path.getsize(out_path)
             if size > MAX_SIZE_BYTES:
                 await query.edit_message_text(
@@ -1130,7 +1148,7 @@ async def handle_stretch_callback(update: Update, context: ContextTypes.DEFAULT_
             video_tg   = await context.bot.get_file(video_file_id)
             video_path = os.path.join(tmpdir, "video.mp4")
             await video_tg.download_to_drive(video_path)
-            out_path = stretch_video(video_path, w_r, h_r, label)
+            out_path = await asyncio.to_thread(stretch_video, video_path, w_r, h_r, label)
             size = os.path.getsize(out_path)
             if size > MAX_SIZE_BYTES:
                 await query.edit_message_text(
@@ -1369,7 +1387,7 @@ async def handle_crop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await tg_file.download_to_drive(video_path)
 
             # Run cropdetect over the whole video to find the tightest crop
-            r = subprocess.run(
+            r = await asyncio.to_thread(subprocess.run,
                 ["ffmpeg", "-i", video_path, "-vf", "cropdetect=limit=16:round=2:reset=0",
                  "-f", "null", "-"],
                 capture_output=True, text=True,
@@ -1390,7 +1408,7 @@ async def handle_crop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
             await status_msg.edit_text("Cropping…")
             out_path = os.path.join(tmpdir, "cropped.mp4")
-            subprocess.run(
+            await asyncio.to_thread(subprocess.run,
                 ["ffmpeg", "-y", "-i", video_path,
                  "-vf", f"crop={cw}:{ch}:{cx}:{cy}",
                  "-c:v", "libx264", "-crf", "23", "-preset", X264_PRESET,
@@ -1468,7 +1486,7 @@ async def handle_getaudio(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 try:
                     import yt_dlp
                     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        ydl.download([original_url])
+                        await asyncio.to_thread(ydl.download, [original_url])
                     # Find whatever file yt-dlp produced
                     candidates = [f for f in Path(tmpdir).iterdir() if f.name.startswith("audio.")]
                     if candidates:
@@ -1490,7 +1508,7 @@ async def handle_getaudio(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 await tg_file.download_to_drive(video_path)
                 # Try codec copy first (lossless, instant)
                 copy_path = os.path.join(tmpdir, "audio.m4a")
-                result = subprocess.run(
+                result = await asyncio.to_thread(subprocess.run,
                     ["ffmpeg", "-y", "-i", video_path, "-vn", "-acodec", "copy", copy_path],
                     capture_output=True,
                 )
@@ -1499,7 +1517,7 @@ async def handle_getaudio(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 else:
                     # Fallback re-encode (handles edge cases like opus-in-mp4)
                     enc_path = os.path.join(tmpdir, "audio.mp3")
-                    result = subprocess.run(
+                    result = await asyncio.to_thread(subprocess.run,
                         ["ffmpeg", "-y", "-i", video_path,
                          "-vn", "-acodec", "libmp3lame", "-q:a", "0", "-threads", "1", enc_path],
                         capture_output=True,
@@ -1517,7 +1535,7 @@ async def handle_getaudio(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             # Convert to MP3 if the source came out in another format (m4a, webm, etc.)
             if audio_path and not audio_path.endswith(".mp3"):
                 mp3_path = os.path.join(tmpdir, "audio_final.mp3")
-                result = subprocess.run(
+                result = await asyncio.to_thread(subprocess.run,
                     ["ffmpeg", "-y", "-i", audio_path,
                      "-vn", "-acodec", "libmp3lame", "-q:a", "0", "-threads", "1", mp3_path],
                     capture_output=True,
@@ -1671,7 +1689,7 @@ async def handle_gif_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 in_path = os.path.join(tmpdir, "input.webm")
                 tg_file = await context.bot.get_file(sticker.file_id)
                 await tg_file.download_to_drive(in_path)
-                out_path = convert_to_gif(in_path, tmpdir)
+                out_path = await asyncio.to_thread(convert_to_gif, in_path, tmpdir)
                 size = os.path.getsize(out_path)
                 if size > 50 * 1024 * 1024:
                     await status_msg.edit_text("❌ GIF is too large. Try a shorter clip.")
@@ -1706,7 +1724,7 @@ async def handle_gif_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             in_path = os.path.join(tmpdir, "input.mp4")
             tg_file = await context.bot.get_file(video.file_id)
             await tg_file.download_to_drive(in_path)
-            out_path = convert_to_gif(in_path, tmpdir)
+            out_path = await asyncio.to_thread(convert_to_gif, in_path, tmpdir)
             size = os.path.getsize(out_path)
             if size > 50 * 1024 * 1024:
                 await status_msg.edit_text(
@@ -1741,7 +1759,7 @@ async def handle_sticker_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE)
             in_path = os.path.join(tmpdir, "input.mp4")
             tg_file = await context.bot.get_file(video.file_id)
             await tg_file.download_to_drive(in_path)
-            out_path = convert_to_sticker(in_path, tmpdir)
+            out_path = await asyncio.to_thread(convert_to_sticker, in_path, tmpdir)
             await status_msg.edit_text("📤 Sending…")
             with open(out_path, "rb") as f:
                 await msg.reply_sticker(sticker=f, read_timeout=120, write_timeout=120)
@@ -1780,7 +1798,7 @@ async def handle_mp4_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 out_path = os.path.join(tmpdir, "output.mp4")
                 tg_file  = await context.bot.get_file(sticker.file_id)
                 await tg_file.download_to_drive(in_path)
-                subprocess.run(
+                await asyncio.to_thread(subprocess.run,
                     ["ffmpeg", "-y", "-i", in_path,
                      "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
                      "-c:v", "libx264", "-crf", "23", "-preset", X264_PRESET,
@@ -1819,7 +1837,7 @@ async def handle_mp4_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             out_path = os.path.join(tmpdir, "output.mp4")
             tg_file  = await context.bot.get_file(animation.file_id)
             await tg_file.download_to_drive(in_path)
-            subprocess.run(
+            await asyncio.to_thread(subprocess.run,
                 ["ffmpeg", "-y", "-i", in_path,
                  "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
                  "-c:v", "libx264", "-crf", "23", "-preset", X264_PRESET,
@@ -1859,6 +1877,9 @@ def main() -> None:
         ApplicationBuilder()
         .token(TOKEN)
         .persistence(persistence)
+        # Work on up to 4 messages at once, so one slow HD conversion doesn't
+        # leave everyone else (or /settings) waiting. Slow steps run in threads.
+        .concurrent_updates(4)
         # Opening a connection to Telegram sometimes takes just over the 5 s
         # default; uploads of large videos need longer than 20 s on home lines.
         .connect_timeout(20.0)
