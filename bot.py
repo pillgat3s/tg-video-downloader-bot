@@ -37,10 +37,18 @@ MAX_SIZE_BYTES = 50 * 1024 * 1024  # 50 MB
 X264_PRESET = os.environ.get("X264_PRESET", "fast")
 X264_THREADS = os.environ.get("X264_THREADS", "2")
 
-# PREFER_H264=1 picks a version Telegram plays as is (H.264, usually 720p on
-# Instagram and TikTok) over the highest resolution, so nothing needs
-# converting. Off by default: best quality, converted when needed.
+# Video quality, chosen per user in /settings:
+#   "sd" picks a version Telegram plays as is (H.264, usually 720p on Instagram
+#        and TikTok), so nothing needs converting and it arrives right away.
+#   "hd" takes the highest resolution and converts it when needed (minutes).
+# PREFER_H264=1 makes SD the default for users who haven't chosen.
 PREFER_H264 = os.environ.get("PREFER_H264", "").strip() in ("1", "true", "yes")
+DEFAULT_QUALITY = "sd" if PREFER_H264 else "hd"
+
+
+def user_quality(user_data: dict) -> str:
+    q = user_data.get("video_quality", DEFAULT_QUALITY)
+    return q if q in ("sd", "hd") else DEFAULT_QUALITY
 _H264_FORMAT = (
     'b[vcodec~="^(avc|h264)"]'
     '/bv*[vcodec~="^(avc|h264)"]+ba'
@@ -82,46 +90,6 @@ URL_PATTERN = re.compile(
 VOLUME_STEPS = [10, 25, 50, 75, 100]  # 100 = replace original audio; <100 = mix on top
 START_STEPS  = [0, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240]
 
-# Text overlay options
-# Fonts are relative to the repo root (bundled in fonts/)
-_FONTS_DIR = Path(__file__).parent / "fonts"
-TEXT_FONTS = [
-    ("Classic",  str(_FONTS_DIR / "TikTokSans-SemiBold.ttf"), None),  # wght=600 — matches TikTok default
-    ("Bold",     str(_FONTS_DIR / "TikTokSans-Bold.ttf"),     None),  # wght=700
-    ("Heavy",    str(_FONTS_DIR / "TikTokSans-Black.ttf"),    None),  # wght=900
-    ("Monospace", None, "DejaVu Sans Mono:Bold"),
-    ("Serif",    None, "DejaVu Serif:Bold"),
-]
-TEXT_COLORS = [
-    ("White",  "white"),
-    ("Yellow", "yellow"),
-    ("Pink",   "HotPink"),
-    ("Black",  "black"),
-]
-TEXT_BORDER_COLORS = [
-    ("Black",  "black@0.85"),
-    ("White",  "white@0.85"),
-    ("None",   "black@0.0"),
-]
-# Font size as fraction of video height — text is always wrapped to fit width
-TEXT_SIZES = [
-    ("Small",  0.05),
-    ("Medium", 0.07),
-    ("Large",  0.09),
-]
-
-def _find_font(fc_query: str) -> str | None:
-    """Return the font file path for a fontconfig query, or None if unavailable."""
-    try:
-        r = subprocess.run(
-            ["fc-match", "--format=%{file}", fc_query],
-            capture_output=True, text=True, timeout=5,
-        )
-        path = r.stdout.strip()
-        return path if path else None
-    except Exception:
-        return None
-
 # token -> {path: str, tmpdir: TemporaryDirectory, duration: float}
 _audio_sessions: dict[str, dict] = {}
 _web_runner: aio_web.AppRunner | None = None
@@ -152,11 +120,12 @@ def downloading_message(url: str) -> str:
     return "Downloading..."
 
 
-def build_ydl_opts(output_path: str, url: str) -> dict:
+def build_ydl_opts(output_path: str, url: str, quality: str = "hd") -> dict:
     opts = {
         "outtmpl": output_path,
-        # Default: no codec restriction — grab the absolute best quality available.
-        "format": _H264_FORMAT if PREFER_H264 else "bestvideo+bestaudio/best",
+        # HD: no codec restriction — grab the absolute best quality available.
+        # SD: prefer a version Telegram plays without converting.
+        "format": _H264_FORMAT if quality == "sd" else "bestvideo+bestaudio/best",
         "merge_output_format": "mp4",
         "quiet": False,
         "no_warnings": False,
@@ -212,86 +181,8 @@ def ensure_telegram_compatible(path: str) -> str:
     return path
 
 
-def _wrap_text(text: str, max_chars: int = 22) -> str:
-    words = text.split()
-    lines, current = [], ""
-    for word in words:
-        if not current:
-            current = word
-        elif len(current) + 1 + len(word) <= max_chars:
-            current += " " + word
-        else:
-            lines.append(current)
-            current = word
-    if current:
-        lines.append(current)
-    return "\n".join(lines)
-
-
-def overlay_text(video_path: str, text: str, font_idx: int, color: str, size_idx: int = 1, border_idx: int = 0) -> str:
-    """Burn TikTok-style centred text onto a video, auto-wrapping to fit width."""
-    out_path = video_path.replace(".mp4", "_text.mp4")
-
-    r = subprocess.run(
-        ["ffprobe", "-v", "quiet", "-select_streams", "v:0",
-         "-show_entries", "stream=width,height", "-of", "csv=p=0", video_path],
-        capture_output=True, text=True, check=True,
-    )
-    vid_w, vid_h = map(int, r.stdout.strip().split(","))
-    _, size_factor = TEXT_SIZES[size_idx]
-    font_px = vid_h * size_factor
-    max_chars = max(8, int((vid_w * 0.9) / (font_px * 0.58)))
-
-    lines = _wrap_text(text, max_chars).split("\n")
-
-    _, bundled_path, fc_query = TEXT_FONTS[font_idx]
-    if bundled_path and Path(bundled_path).exists():
-        font_path = bundled_path
-    elif fc_query:
-        font_path = _find_font(fc_query)
-    else:
-        font_path = None
-
-    _, border_color = TEXT_BORDER_COLORS[border_idx]
-
-    # Render each line as its own drawtext so x=(w-text_w)/2 centers it individually
-    line_h   = font_px * 1.18   # approximate line height for TikTok Sans
-    spacing  = font_px * 0.12   # gap between lines
-    total_h  = len(lines) * line_h + (len(lines) - 1) * spacing
-    start_y  = (vid_h - total_h) / 2
-
-    filters = []
-    line_files = []
-    for i, line in enumerate(lines):
-        lf = video_path.replace(".mp4", f"_line{i}.txt")
-        Path(lf).write_text(line, encoding="utf-8")
-        line_files.append(lf)
-        y = start_y + i * (line_h + spacing)
-        f = (
-            f"drawtext=textfile='{lf}'"
-            f":fontsize={font_px:.1f}"
-            f":fontcolor={color}"
-            f":borderw={max(1, round(font_px * 0.04))}:bordercolor={border_color}"
-            f":x=(w-text_w)/2:y={y:.1f}"
-        )
-        if font_path:
-            f += f":fontfile='{font_path}'"
-        filters.append(f)
-
-    subprocess.run(
-        ["ffmpeg", "-y", "-i", video_path,
-         "-vf", ",".join(filters),
-         "-c:v", "libx264", "-crf", "23", "-preset", X264_PRESET,
-         "-threads", X264_THREADS, "-c:a", "copy", out_path],
-        check=True, capture_output=True,
-    )
-    for lf in line_files:
-        Path(lf).unlink(missing_ok=True)
-    return out_path
-
-
-
-def _download_youtube_pytubefix(url: str, output_dir: str, yt_cookies_path: str | None = None) -> tuple[str, dict]:
+def _download_youtube_pytubefix(url: str, output_dir: str, yt_cookies_path: str | None = None,
+                                quality: str = "hd") -> tuple[str, dict]:
     from pytubefix import YouTube
 
     yt = YouTube(url)
@@ -321,17 +212,19 @@ def _download_youtube_pytubefix(url: str, output_dir: str, yt_cookies_path: str 
     else:
         path = stream.download(output_path=output_dir, filename="yt_video.mp4")
 
-    path = reencode_h264(path)
+    # SD keeps a stream that is already H.264 as it is; HD always re-encodes.
+    path = ensure_telegram_compatible(path) if quality == "sd" else reencode_h264(path)
     info = {"title": yt.title, "duration": yt.length, "width": None, "height": None}
     return path, info
 
 
-def download_video(url: str, output_path: str, yt_cookies_path: str | None = None) -> tuple[str, dict]:
+def download_video(url: str, output_path: str, yt_cookies_path: str | None = None,
+                   quality: str = "hd") -> tuple[str, dict]:
     import yt_dlp
     if is_youtube_url(url):
         output_dir = str(Path(output_path).parent)
         try:
-            return _download_youtube_pytubefix(url, output_dir, yt_cookies_path)
+            return _download_youtube_pytubefix(url, output_dir, yt_cookies_path, quality)
         except Exception as e:
             logger.warning("pytubefix failed: %s: %s", type(e).__name__, e)
             raise
@@ -340,7 +233,7 @@ def download_video(url: str, output_path: str, yt_cookies_path: str | None = Non
     if _is_tiktok_photo_url(url):
         return download_tiktok_slideshow(url, output_dir)
 
-    opts = build_ydl_opts(output_path, url)
+    opts = build_ydl_opts(output_path, url, quality)
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
@@ -798,14 +691,13 @@ async def post_init(application: Application) -> None:
 
     await application.bot.set_my_commands([
         ("audio",   "Add music to a video — reply to a video"),
-        ("text",    "Add text to a video — reply to a video"),
         ("stretch", "Resize a video — reply to a video"),
         ("crop",    "Remove black borders — reply to a video"),
         ("gif",     "Convert a video or sticker to GIF — reply to a video or sticker"),
         ("sticker", "Convert a video to a Telegram sticker — reply to a video"),
         ("mp4",     "Convert a GIF or sticker to MP4 — reply to a GIF or sticker"),
         ("getaudio","Extract audio — reply to a video"),
-        ("settings","View and adjust your preferences"),
+        ("settings","Video quality (SD/HD) and mix volume"),
         ("help",    "Show all commands and info"),
     ])
 
@@ -1158,7 +1050,8 @@ async def process_url(update: Update, context: ContextTypes.DEFAULT_TYPE, url: s
         with tempfile.TemporaryDirectory() as tmpdir:
             output_template = os.path.join(tmpdir, "video.%(ext)s")
             try:
-                video_path, info = download_video(url, output_template, yt_cookies_path)
+                video_path, info = download_video(url, output_template, yt_cookies_path,
+                                                  user_quality(context.user_data))
             except yt_dlp.utils.UnsupportedError:
                 await status_msg.edit_text("Unsupported URL or platform.")
                 return
@@ -1251,7 +1144,8 @@ async def handle_compress_callback(update: Update, context: ContextTypes.DEFAULT
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
             output_template = os.path.join(tmpdir, "video.%(ext)s")
-            video_path, info = download_video(url, output_template)
+            video_path, info = download_video(url, output_template,
+                                              quality=user_quality(context.user_data))
             await query.edit_message_text(
                 "🗜 Compressing to fit under 50 MB… this can take a few minutes."
             )
@@ -1507,7 +1401,6 @@ HELP_TEXT = (
     "━━━━━━━━━━━━━\n"
     "*Commands*\n\n"
     "/audio — Reply to one of my videos to add music to it\n"
-    "/text — Reply to one of my videos to add text to it\n"
     "/stretch — Reply to one of my videos to resize it \\(9:16, 16:9, 1:1\\)\n"
     "/crop — Reply to one of my videos to remove black borders\n"
     "/gif — Reply to one of my videos or a video sticker to convert it to a GIF\n"
@@ -1515,7 +1408,7 @@ HELP_TEXT = (
     "/mp4 — Reply to a GIF or video sticker to convert it to a proper video\n"
     "/getaudio — Reply to one of my videos to extract the audio\n"
     "/setcookies — Provide your YouTube cookies for better access\n"
-    "/settings — View and adjust your preferences\n"
+    "/settings — Video quality \\(SD instant, HD slower\\) and default mix volume\n"
     "/help — Show this message"
 )
 
@@ -1529,50 +1422,30 @@ async def handle_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 # /settings
 # ---------------------------------------------------------------------------
 
+SETTINGS_TEXT = (
+    "⚙️ *Settings*\n\n"
+    "🎬 *Video quality*\n"
+    "SD — arrives instantly\n"
+    "HD — sharper, but can take a few minutes"
+)
+
+
 def build_settings_keyboard(user_data: dict) -> InlineKeyboardMarkup:
+    q = user_quality(user_data)
     vol = user_data.get("mix_volume", 100)
-    vi  = VOLUME_STEPS.index(vol) if vol in VOLUME_STEPS else len(VOLUME_STEPS) - 1
     vol_label = "🔇 Replace audio" if vol == 100 else f"🔊 Mix at {vol}%"
 
-    fi          = user_data.get("text_font",   0)
-    ci          = user_data.get("text_color",  0)
-    si          = user_data.get("text_size",   1)
-    bi          = user_data.get("text_border", 0)
-    font_label   = TEXT_FONTS[fi][0]
-    color_label  = TEXT_COLORS[ci][0]
-    size_label   = TEXT_SIZES[si][0]
-    border_label = TEXT_BORDER_COLORS[bi][0]
-
     rows = [
+        [InlineKeyboardButton("🎬 Video quality", callback_data="settings:noop")],
+        [
+            InlineKeyboardButton(("✅ " if q == "sd" else "") + "SD · instant", callback_data="settings:quality_sd"),
+            InlineKeyboardButton(("✅ " if q == "hd" else "") + "HD · slower", callback_data="settings:quality_hd"),
+        ],
         [InlineKeyboardButton("🏚 Default mix volume", callback_data="settings:noop")],
         [
             InlineKeyboardButton("◄", callback_data="settings:vol_down"),
             InlineKeyboardButton(vol_label, callback_data="settings:noop"),
             InlineKeyboardButton("►", callback_data="settings:vol_up"),
-        ],
-        [InlineKeyboardButton("🔤 Text font", callback_data="settings:noop")],
-        [
-            InlineKeyboardButton("◄", callback_data="settings:font_prev"),
-            InlineKeyboardButton(font_label, callback_data="settings:noop"),
-            InlineKeyboardButton("►", callback_data="settings:font_next"),
-        ],
-        [InlineKeyboardButton("🎨 Text color", callback_data="settings:noop")],
-        [
-            InlineKeyboardButton("◄", callback_data="settings:color_prev"),
-            InlineKeyboardButton(color_label, callback_data="settings:noop"),
-            InlineKeyboardButton("►", callback_data="settings:color_next"),
-        ],
-        [InlineKeyboardButton("🖊 Text border", callback_data="settings:noop")],
-        [
-            InlineKeyboardButton("◄", callback_data="settings:border_prev"),
-            InlineKeyboardButton(border_label, callback_data="settings:noop"),
-            InlineKeyboardButton("►", callback_data="settings:border_next"),
-        ],
-        [InlineKeyboardButton("🕡 Text size", callback_data="settings:noop")],
-        [
-            InlineKeyboardButton("◄", callback_data="settings:size_prev"),
-            InlineKeyboardButton(size_label, callback_data="settings:noop"),
-            InlineKeyboardButton("►", callback_data="settings:size_next"),
         ],
         [InlineKeyboardButton("✅ Done", callback_data="settings:close")],
     ]
@@ -1581,7 +1454,7 @@ def build_settings_keyboard(user_data: dict) -> InlineKeyboardMarkup:
 
 async def handle_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        "⚙️ *Settings*",
+        SETTINGS_TEXT,
         parse_mode="Markdown",
         reply_markup=build_settings_keyboard(context.user_data),
     )
@@ -1596,86 +1469,26 @@ async def handle_settings_callback(update: Update, context: ContextTypes.DEFAULT
         return
 
     if action == "close":
-        await query.edit_message_text("⚙️ Settings saved.")
+        q = user_quality(context.user_data).upper()
+        await query.edit_message_text(f"⚙️ Settings saved. Video quality: {q}.")
         return
+
+    before = (user_quality(context.user_data), context.user_data.get("mix_volume", 100))
+
+    if action in ("quality_sd", "quality_hd"):
+        context.user_data["video_quality"] = action.split("_", 1)[1]
 
     vol = context.user_data.get("mix_volume", 100)
     vi  = VOLUME_STEPS.index(vol) if vol in VOLUME_STEPS else len(VOLUME_STEPS) - 1
-
     if action == "vol_down":
         context.user_data["mix_volume"] = VOLUME_STEPS[max(0, vi - 1)]
     elif action == "vol_up":
         context.user_data["mix_volume"] = VOLUME_STEPS[min(len(VOLUME_STEPS) - 1, vi + 1)]
 
-    fi = context.user_data.get("text_font", 0)
-    ci = context.user_data.get("text_color", 0)
-    si = context.user_data.get("text_size",   1)
-    bi = context.user_data.get("text_border", 0)
-    if action == "font_prev":
-        context.user_data["text_font"] = (fi - 1) % len(TEXT_FONTS)
-    elif action == "font_next":
-        context.user_data["text_font"] = (fi + 1) % len(TEXT_FONTS)
-    elif action == "color_prev":
-        context.user_data["text_color"] = (ci - 1) % len(TEXT_COLORS)
-    elif action == "color_next":
-        context.user_data["text_color"] = (ci + 1) % len(TEXT_COLORS)
-    elif action == "border_prev":
-        context.user_data["text_border"] = (bi - 1) % len(TEXT_BORDER_COLORS)
-    elif action == "border_next":
-        context.user_data["text_border"] = (bi + 1) % len(TEXT_BORDER_COLORS)
-    elif action == "size_prev":
-        context.user_data["text_size"] = max(0, si - 1)
-    elif action == "size_next":
-        context.user_data["text_size"] = min(len(TEXT_SIZES) - 1, si + 1)
-    await query.edit_message_reply_markup(build_settings_keyboard(context.user_data))
-
-
-async def handle_text_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _chat_is_active(context, update.effective_chat): return
-    msg = update.message
-    text = " ".join(context.args or []).strip()
-    if not text:
-        await msg.reply_text("Usage: reply to a video with /text your message here")
-        return
-    if not msg.reply_to_message or not msg.reply_to_message.video:
-        await msg.reply_text("Reply to one of my videos with /text to add text to it.")
-        return
-    video    = msg.reply_to_message.video
-    font_idx   = context.user_data.get("text_font",   0)
-    col_idx    = context.user_data.get("text_color",  0)
-    size_idx   = context.user_data.get("text_size",   1)
-    border_idx = context.user_data.get("text_border", 0)
-    _, color = TEXT_COLORS[col_idx]
-
-    status_msg = await msg.reply_text("Adding text…")
-    try:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tg_file    = await context.bot.get_file(video.file_id)
-            video_path = os.path.join(tmpdir, "video.mp4")
-            await tg_file.download_to_drive(video_path)
-            out_path = overlay_text(video_path, text, font_idx, color, size_idx, border_idx)
-            size = os.path.getsize(out_path)
-            if size > MAX_SIZE_BYTES:
-                await status_msg.edit_text(f"Result is too large ({size/1024/1024:.1f} MB).")
-                return
-            await status_msg.edit_text("📤 Sending…")
-            with open(out_path, "rb") as f:
-                await msg.reply_video(
-                    video=f,
-                    supports_streaming=True,
-                    width=video.width,
-                    height=video.height,
-                    duration=video.duration,
-                    read_timeout=120,
-                    write_timeout=120,
-                )
-            await status_msg.delete()
-    except subprocess.CalledProcessError as e:
-        logger.error("text overlay ffmpeg error: %s", e.stderr)
-        await status_msg.edit_text("❌ Failed to add text.")
-    except Exception:
-        logger.exception("text overlay error")
-        await status_msg.edit_text("❌ An unexpected error occurred.")
+    # Telegram rejects an edit that changes nothing (e.g. tapping the option
+    # that is already selected), so only redraw when something changed.
+    if (user_quality(context.user_data), context.user_data.get("mix_volume", 100)) != before:
+        await query.edit_message_reply_markup(build_settings_keyboard(context.user_data))
 
 
 async def handle_crop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2199,7 +2012,6 @@ def main() -> None:
     app.add_handler(CommandHandler("on",         handle_on))
     app.add_handler(CommandHandler("off",        handle_off))
     app.add_handler(CommandHandler("audio",      handle_audio_cmd))
-    app.add_handler(CommandHandler("text",       handle_text_cmd))
     app.add_handler(CommandHandler("stretch",    handle_stretch))
     app.add_handler(CommandHandler("crop",       handle_crop))
     app.add_handler(CommandHandler("getaudio",   handle_getaudio))
