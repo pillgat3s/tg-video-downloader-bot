@@ -37,6 +37,17 @@ MAX_SIZE_BYTES = 50 * 1024 * 1024  # 50 MB
 X264_PRESET = os.environ.get("X264_PRESET", "fast")
 X264_THREADS = os.environ.get("X264_THREADS", "2")
 
+# PREFER_H264=1 picks a version Telegram plays as is (H.264, usually 720p on
+# Instagram and TikTok) over the highest resolution, so nothing needs
+# converting. Off by default: best quality, converted when needed.
+PREFER_H264 = os.environ.get("PREFER_H264", "").strip() in ("1", "true", "yes")
+_H264_FORMAT = (
+    'b[vcodec~="^(avc|h264)"]'
+    '/bv*[vcodec~="^(avc|h264)"]+ba'
+    '/b[vcodec~=?"^(avc|h264)"]'   # Instagram's progressive MP4s report no codec
+    '/bv*+ba/b'
+)
+
 MINI_APP_HOST = os.environ.get("RAILWAY_PUBLIC_DOMAIN", "").strip()
 
 COOKIES_FILE = Path("cookies.txt")
@@ -144,8 +155,8 @@ def downloading_message(url: str) -> str:
 def build_ydl_opts(output_path: str, url: str) -> dict:
     opts = {
         "outtmpl": output_path,
-        # No codec restriction — grab the absolute best quality available
-        "format": "bestvideo+bestaudio/best",
+        # Default: no codec restriction — grab the absolute best quality available.
+        "format": _H264_FORMAT if PREFER_H264 else "bestvideo+bestaudio/best",
         "merge_output_format": "mp4",
         "quiet": False,
         "no_warnings": False,
